@@ -348,6 +348,8 @@ function M.setup(opts)
     function(ctx, args) return M.search(ctx, args) end, { query = "string?" })
   action("typst_next_match", "Typst: Next Match", "Go to the next match of the preview's search.", step_action(false))
   action("typst_prev_match", "Typst: Previous Match", "Go to the previous match of the preview's search.", step_action(true))
+  action("typst_timings", "Typst: Toggle Timings",
+    "Show where the preview's time goes: compile, render, encode and write.", key_action("t"))
   return M
 end
 

@@ -24,3 +24,9 @@ typst-render = "0.15.1"
 
 [dev-dependencies]
 tiny-skia = "0.12.0"
+
+[profile.release]
+# Typst is most of the binary and runs on every keystroke; whole-program
+# optimization makes compiles noticeably faster for a slower build.
+lto = "fat"
+codegen-units = 1

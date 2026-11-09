@@ -112,6 +112,7 @@ Actions, also in the command palette under **Typst**:
 | `typst_dark_images` | invert images too in the dark preview, or let them keep their colors |
 | `typst_follow` | follow the cursor on or off |
 | `typst_center` | keep the cursor centered in the preview, on or off |
+| `typst_timings` | show where the preview's time goes, on or off |
 | `typst_goto_error` | jump the editor to the next error, or warning when there are none |
 | `typst_zoom_in`, `typst_zoom_out`, `typst_zoom_reset` | zoom the preview |
 | `typst_search` | search the preview from the command palette and pick a match (see below) |
@@ -152,6 +153,7 @@ Keys in the preview pane:
 | `f` | follow the cursor on or off |
 | `c` | keep the cursor centered on or off |
 | `r` | recompile everything and redraw every page |
+| `t` | show where the time goes: compile, then render, convert, encode and write for the pages last drawn |
 | `q` | close |
 
 ## Options

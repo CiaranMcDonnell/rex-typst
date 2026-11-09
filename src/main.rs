@@ -189,6 +189,21 @@ struct Input {
     hscroll: usize,
 }
 
+/// Where the time went in a draw that rendered pages, for `t`.
+#[derive(Clone, Copy, Default)]
+struct DrawTimes {
+    pages: usize,
+    /// Typst's rasterizer.
+    render: Duration,
+    /// Padding to cells, the colors, and the dark preview's inversion.
+    convert: Duration,
+    /// Compressing and encoding for the kitty protocol.
+    encode: Duration,
+    /// Writing the frame to the terminal, and how much.
+    write: Duration,
+    bytes: usize,
+}
+
 /// Gap between pages, in rows.
 const GAP: usize = 1;
 
@@ -254,6 +269,11 @@ struct App {
     /// What to put back if the palette search is cancelled.
     remote_saved: Option<Input>,
     dirty: bool,
+    /// Show where the time goes in the status line.
+    show_times: bool,
+    /// The draw in progress, and the last one that rendered pages.
+    draw_times: DrawTimes,
+    last_times: Option<DrawTimes>,
 }
 
 impl App {
@@ -762,7 +782,9 @@ impl App {
         }
         let page = self.doc.as_ref()?.pages().get(i)?;
         let opts = typst_render::RenderOptions { pixel_per_pt: Scalar::new(slot.scale), render_bleed: false };
+        let t0 = Instant::now();
         let pixmap = typst_render::render(page, &opts);
+        let t1 = Instant::now();
         // Pad to whole cells, so page rows line up with terminal rows.
         let (pw, ph) = (pixmap.width(), pixmap.height());
         let w = slot.cols as u32 * self.term.cw;
@@ -787,7 +809,13 @@ impl App {
         paint_highlights(&mut rgb, w, h, slot.scale, self.search.highlights(i));
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
+        let t2 = Instant::now();
         kitty::upload(out, id, w, h, &rgb).ok()?;
+        let dt = &mut self.draw_times;
+        dt.pages += 1;
+        dt.render += t1 - t0;
+        dt.convert += t2 - t1;
+        dt.encode += t2.elapsed();
         self.images.insert(slot.key, Image { id, bytes: rgb.len() });
         Some(id)
     }
@@ -825,6 +853,7 @@ impl App {
 
     fn draw(&mut self) -> io::Result<()> {
         self.dirty = false;
+        self.draw_times = DrawTimes::default();
         // Synchronized output: the terminal shows the whole frame at once.
         // Terminals without it ignore the sequence.
         let mut out = b"\x1b[?2026h".to_vec();
@@ -887,9 +916,38 @@ impl App {
             self.placeholder = false;
         }
         out.extend_from_slice(b"\x1b[?2026l");
+        let t0 = Instant::now();
         let mut stdout = io::stdout().lock();
         stdout.write_all(&out)?;
-        stdout.flush()
+        stdout.flush()?;
+        if self.draw_times.pages > 0 {
+            self.draw_times.write = t0.elapsed();
+            self.draw_times.bytes = out.len();
+            self.last_times = Some(self.draw_times);
+            // The status line went out before the write was timed: draw it
+            // again with the whole story.
+            self.dirty |= self.show_times;
+        }
+        Ok(())
+    }
+
+    /// Where the time went, for the status line: the last compile, then the
+    /// last draw that rendered pages.
+    fn times_text(&self) -> String {
+        let ms = |d: Duration| d.as_millis();
+        let mut s = format!("compile {}ms", self.compile_ms);
+        if let Some(t) = &self.last_times {
+            s.push_str(&format!(
+                "  render {}p {}ms  convert {}ms  encode {}ms  write {}ms {:.1}MB",
+                t.pages,
+                ms(t.render),
+                ms(t.convert),
+                ms(t.encode),
+                ms(t.write),
+                t.bytes as f64 / (1 << 20) as f64,
+            ));
+        }
+        s
     }
 
     fn status_line(&mut self) -> String {
@@ -920,6 +978,10 @@ impl App {
                 return format!("\x1b[2m{left}\x1b[0m  {}", clip(msg, cols.saturating_sub(left_len + 2)));
             }
             self.message = None;
+        }
+        if self.show_times {
+            let s = self.times_text();
+            return format!("\x1b[2m{left}\x1b[0m  {}", clip(&s, cols.saturating_sub(left_len + 2)));
         }
         let (state, state_len) = if !self.errors.is_empty() {
             let s = format!("✗ {} error{}", self.errors.len(), if self.errors.len() == 1 { "" } else { "s" });
@@ -1085,6 +1147,10 @@ impl App {
                 } else {
                     "images keep their colors in the dark preview"
                 });
+            }
+            KeyCode::Char('t') => {
+                self.show_times = !self.show_times;
+                self.dirty = true;
             }
             KeyCode::Char('f') => {
                 self.follow = !self.follow;
@@ -1356,6 +1422,9 @@ fn start(args: &Args) -> anyhow::Result<()> {
         input: None,
         remote_saved: None,
         dirty: true,
+        show_times: false,
+        draw_times: DrawTimes::default(),
+        last_times: None,
     };
     if app.main != open {
         app.notify(format!("previewing {}, which includes {}", file_name(&app.main), file_name(&open)));
