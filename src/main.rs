@@ -1307,6 +1307,11 @@ fn start(args: &Args) -> anyhow::Result<()> {
         hook(info);
     }));
     terminal::enable_raw_mode()?;
+    // crossterm installs its SIGWINCH handler on the first poll. Do it now:
+    // Rex sends the pane's real size about a second after it opens, often
+    // while the first compile is running, and a signal before the handler
+    // exists is lost.
+    let _ = event::poll(Duration::ZERO);
     execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide, event::EnableMouseCapture)?;
     // No autowrap: a line that runs past the last column of the last row
     // would scroll the screen, and the pages with it.
@@ -1375,6 +1380,11 @@ fn run(
     app.compile();
     let mut changed_at: Option<Instant> = None;
     loop {
+        // In case a resize signal was missed anyway (one that came while
+        // the fonts were loading, say), check the size itself. It's one ioctl.
+        if terminal::size().is_ok_and(|(c, r)| (c.max(1), r.max(2)) != (app.term.cols, app.term.rows)) {
+            app.resize();
+        }
         if event::poll(Duration::from_millis(25))? {
             match event::read()? {
                 Event::Key(k) => {
