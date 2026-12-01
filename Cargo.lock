@@ -2178,6 +2178,7 @@ dependencies = [
  "notify",
  "rmpv",
  "serde_json",
+ "tiny-skia",
  "typst",
  "typst-ide",
  "typst-kit",

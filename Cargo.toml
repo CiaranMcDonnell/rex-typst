@@ -20,3 +20,6 @@ typst-ide = "0.15.1"
 typst-kit = { version = "0.15.1", features = ["scan-fonts", "embedded-fonts", "system-files", "system-downloader", "datetime", "watcher"] }
 typst-layout = "0.15.1"
 typst-render = "0.15.1"
+
+[dev-dependencies]
+tiny-skia = "0.12.0"

@@ -206,8 +206,8 @@ function M.setup(opts)
     function(ctx, args) return M.open(ctx, args) end, { file = "string?", placement = "string?" })
   action("typst_close", "Typst: Close Preview", "Close the preview.",
     function(ctx) return M.close(ctx) end)
-  action("typst_next_page", "Typst: Next Page", "Scroll the preview to the next page.", key_action("n"))
-  action("typst_prev_page", "Typst: Previous Page", "Scroll the preview to the previous page.", key_action("p"))
+  action("typst_next_page", "Typst: Next Page", "Scroll the preview to the next page.", key_action("J"))
+  action("typst_prev_page", "Typst: Previous Page", "Scroll the preview to the previous page.", key_action("K"))
   action("typst_fit", "Typst: Toggle Fit Width / Page", "Fit the page width, or whole pages.", key_action("w"))
   action("typst_dark", "Typst: Toggle Dark Preview", "Invert the preview's colors.", key_action("i"))
   action("typst_dark_images", "Typst: Toggle Dark Images",

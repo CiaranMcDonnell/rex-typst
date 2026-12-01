@@ -14,6 +14,8 @@ server is on another machine.
 - **Go to errors**: `e` jumps the editor to each compile error in turn.
 - **Follows your cursor** in Neovim, optionally keeping it centered in the preview.
 - **Zoom** in and out, and scroll sideways when the page is wider than the pane.
+- **Search** the rendered document with `/`: matches are highlighted on the pages as you
+  type, and `n` `N` step through them.
 - **Incremental**: the Typst compiler (0.15) is built in and keeps running, so a change
   recompiles only what it touched, and only redrawn pages are sent to the terminal.
 - Compile errors show under the preview and in Rex's status.
@@ -120,7 +122,10 @@ Keys in the preview pane:
 | `+` `-`, ctrl-wheel | zoom in, out |
 | `0` | reset the zoom |
 | `ctrl-d` `ctrl-u`, `space` `b` | half page, page |
-| `n` `p` | next, previous page |
+| `n` `p`, `J` `K` | next, previous page |
+| `/` | search: type to find and highlight, `enter` to keep it, `esc` to cancel |
+| `n` `N` | with a search on: next, previous match (`J` `K` still turn pages) |
+| `esc` | turn the search off |
 | `g` `G` | first, last page |
 | click | jump the editor to that spot |
 | `e` | jump the editor to the next error (or warning) |
@@ -174,6 +179,11 @@ whole cells, compressed, and uploaded once; scrolling only moves placements, sho
 visible part of each page. Pages are kept in the terminal up to `image_mb`; past that the
 ones furthest from the view are freed and rendered again when they come back, since
 terminals (Rex's iPad app among them) limit how much image data a pane can hold.
+
+Search reads the text and glyph positions from the laid-out pages, so it finds what the
+document shows (headings, math text, generated content) rather than the source. Case is
+ignored unless the query has a capital, and line breaks match spaces. Matches are tinted
+into the page images, so only pages whose highlights change are sent again.
 
 With Neovim, rex-typst keeps one msgpack-RPC connection to its socket and installs
 autocmds that push the cursor, the unsaved text of `.typ` buffers, and saves as they

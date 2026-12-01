@@ -3,6 +3,7 @@
 mod editor;
 mod kitty;
 mod project;
+mod search;
 mod world;
 
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,7 @@ use typst_ide::Jump;
 use typst_layout::PagedDocument;
 
 use editor::{Editor, EditorLink, FromEditor};
+use search::Search;
 use world::TypstWorld;
 
 #[derive(Parser)]
@@ -140,6 +142,16 @@ struct Image {
     bytes: usize,
 }
 
+/// The search query being typed after `/`, and what to go back to if it's
+/// cancelled.
+struct Input {
+    text: String,
+    prev_query: String,
+    prev_current: Option<usize>,
+    scroll: usize,
+    hscroll: usize,
+}
+
 /// Gap between pages, in rows.
 const GAP: usize = 1;
 
@@ -197,6 +209,9 @@ struct App {
     placeholder: bool,
     /// Rows above the status line that hold error text.
     error_rows: usize,
+    search: Search,
+    /// Typing a search query.
+    input: Option<Input>,
     dirty: bool,
 }
 
@@ -234,6 +249,11 @@ impl App {
         // Start over at the first one when they change.
         if !self.errors.iter().chain(&self.warnings).map(|p| &p.text).eq(old.iter()) {
             self.next_problem = 0;
+        }
+        // Find the search again in the new pages, without moving the view.
+        if self.search.active() {
+            let query = self.search.query.clone();
+            self.search.run(self.doc.as_ref(), &self.page_hashes, &query);
         }
         // Drop memoized results unused for the last 10 compiles, like `typst watch`.
         typst::comemo::evict(10);
@@ -325,7 +345,8 @@ impl App {
             let h = (page.frame.height().to_pt() * scale).ceil() as u32;
             let cols = w.div_ceil(t.cw).clamp(1, u16::MAX as u32) as u16;
             let rows = h.div_ceil(t.ch).clamp(1, u16::MAX as u32) as u16;
-            let key = hash128(&(self.page_hashes[i], scale.to_bits(), self.invert, self.invert_images, t.cw, t.ch));
+            let marks = self.search.page_key(i);
+            let key = hash128(&(self.page_hashes[i], scale.to_bits(), self.invert, self.invert_images, t.cw, t.ch, marks));
             self.slots.push(Slot { top, cols, rows, col: 0, scale, key });
             top += rows as usize + GAP;
         }
@@ -419,6 +440,144 @@ impl App {
         self.slots.iter().rposition(|s| s.top <= probe).unwrap_or(0)
     }
 
+    /// The document row a match starts on.
+    fn match_row(&self, i: usize) -> Option<usize> {
+        let m = self.search.matches.get(i)?;
+        let slot = self.slots.get(m.page)?;
+        Some(slot.top + (m.rects.first()?[1] * slot.scale / self.term.ch as f64) as usize)
+    }
+
+    /// Scroll to a match and make it the current one.
+    fn goto_match(&mut self, i: usize) {
+        let Some(m) = self.search.matches.get(i) else { return };
+        let Some(page) = NonZeroUsize::new(m.page + 1) else { return };
+        let r = m.rects[0];
+        let pos = PagedPosition { page, point: Point::new(Abs::pt(r[0]), Abs::pt(r[1])) };
+        self.search.current = Some(i);
+        self.relayout();
+        self.reveal(&pos, false);
+        self.dirty = true;
+    }
+
+    /// The first match at or below a row, going round to the first.
+    fn match_from(&self, row: usize) -> Option<usize> {
+        let n = self.search.matches.len();
+        (0..n).find(|&i| self.match_row(i).is_some_and(|r| r >= row)).or((n > 0).then_some(0))
+    }
+
+    /// Start typing a search after `/`.
+    fn begin_search(&mut self) {
+        self.input = Some(Input {
+            text: String::new(),
+            prev_query: self.search.query.clone(),
+            prev_current: self.search.current,
+            scroll: self.scroll,
+            hscroll: self.hscroll,
+        });
+        self.dirty = true;
+    }
+
+    /// Search as the query is typed, from where the view was when `/` was
+    /// pressed.
+    fn search_typed(&mut self) {
+        let Some(input) = &self.input else { return };
+        let (text, scroll, hscroll) = (input.text.clone(), input.scroll, input.hscroll);
+        self.search.current = None;
+        self.search.run(self.doc.as_ref(), &self.page_hashes, &text);
+        self.scroll = scroll;
+        self.hscroll = hscroll;
+        match self.match_from(scroll) {
+            Some(i) => self.goto_match(i),
+            None => {
+                self.relayout();
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Put back the search and view from before `/`.
+    fn cancel_search(&mut self) {
+        let Some(input) = self.input.take() else { return };
+        self.search.current = None;
+        self.search.run(self.doc.as_ref(), &self.page_hashes, &input.prev_query);
+        self.search.current = input.prev_current.filter(|&c| c < self.search.matches.len());
+        self.scroll = input.scroll;
+        self.hscroll = input.hscroll;
+        self.relayout();
+        self.dirty = true;
+    }
+
+    fn finish_search(&mut self) {
+        // Enter on its own searches for the last query again, as in Vim.
+        if let Some(input) = self.input.as_mut().filter(|i| i.text.is_empty() && !i.prev_query.is_empty()) {
+            input.text = input.prev_query.clone();
+            self.search_typed();
+        }
+        if self.search.active() && self.search.matches.is_empty() {
+            // Keep the search there was, so a typo doesn't lose it.
+            let q = self.search.query.clone();
+            self.cancel_search();
+            self.notify(format!("no matches for {q}"));
+            return;
+        }
+        self.input = None;
+        if !self.search.active() {
+            self.relayout();
+            self.dirty = true;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    /// Go to the next match, or the previous with `back`, going round.
+    fn step_match(&mut self, back: bool) {
+        let n = self.search.matches.len();
+        if n == 0 {
+            return;
+        }
+        let i = match self.search.current {
+            Some(c) if back => (c + n - 1) % n,
+            Some(c) => (c + 1) % n,
+            None => self.match_from(self.scroll).unwrap_or(0),
+        };
+        let wrapped = self.search.current.is_some_and(|c| if back { i > c } else { i < c });
+        self.goto_match(i);
+        if wrapped {
+            self.notify(if back { "search hit the top, went on from the bottom" } else { "search hit the bottom, went on from the top" });
+        }
+    }
+
+    /// A key while typing a search.
+    fn search_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(input) = &mut self.input else { return };
+        match k.code {
+            KeyCode::Esc => self.cancel_search(),
+            KeyCode::Char('c') | KeyCode::Char('g') if ctrl => self.cancel_search(),
+            KeyCode::Enter => self.finish_search(),
+            KeyCode::Backspace if input.text.is_empty() => self.cancel_search(),
+            KeyCode::Backspace => {
+                input.text.pop();
+                self.search_typed();
+            }
+            KeyCode::Char('u') if ctrl => {
+                input.text.clear();
+                self.search_typed();
+            }
+            KeyCode::Char('w') if ctrl => {
+                let t = input.text.trim_end().len();
+                let cut = input.text[..t].rfind(char::is_whitespace).map_or(0, |p| p + 1);
+                input.text.truncate(cut);
+                self.search_typed();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                input.text.push(c);
+                self.search_typed();
+            }
+            _ => {}
+        }
+    }
+
     fn goto_page(&mut self, page: usize) {
         if let Some(s) = self.slots.get(page) {
             self.scroll = s.top;
@@ -478,6 +637,7 @@ impl App {
                 }
             }
         }
+        paint_highlights(&mut rgb, w, h, slot.scale, self.search.highlights(i));
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         kitty::upload(out, id, w, h, &rgb).ok()?;
@@ -587,6 +747,20 @@ impl App {
 
     fn status_line(&mut self) -> String {
         let cols = self.term.cols as usize;
+        if let Some(input) = &self.input {
+            let n = self.search.matches.len();
+            let count = match (n, self.search.current) {
+                (0, _) if input.text.is_empty() => String::new(),
+                (0, _) => "  \x1b[31mno matches\x1b[0m".to_string(),
+                (n, Some(c)) => format!("  \x1b[2m{}/{n}\x1b[0m", c + 1),
+                (n, None) => format!("  \x1b[2m{n}\x1b[0m"),
+            };
+            // Show the end of a query too long for the line.
+            let room = cols.saturating_sub(16).max(1);
+            let chars: Vec<char> = input.text.chars().filter(|c| !c.is_control()).collect();
+            let shown: String = chars[chars.len().saturating_sub(room)..].iter().collect();
+            return format!(" /{shown}\x1b[7m \x1b[0m{count}");
+        }
         let n = self.slots.len();
         let left = if n > 0 {
             format!(" {}  {}/{n}", file_name(&self.main), self.current_page() + 1)
@@ -629,10 +803,15 @@ impl App {
         if !self.follow {
             flags.push_str("  nofollow");
         }
+        if self.search.active() {
+            let n = self.search.matches.len();
+            let at = self.search.current.map_or(String::new(), |c| format!("{}/", c + 1));
+            flags.push_str(&format!("  /{} {at}{n}", clip(&self.search.query, 20)));
+        }
         let used = left_len + 2 + state_len + flags.chars().count();
         let hint = [
-            "  j/k scroll  +/- zoom  n/p page  w fit  c center  i dark  f follow  q quit",
-            "  j/k scroll  +/- zoom  n/p page  q quit",
+            "  j/k scroll  +/- zoom  n/p page  / search  w fit  c center  i dark  f follow  q quit",
+            "  j/k scroll  +/- zoom  n/p page  / search  q quit",
             "",
         ]
         .into_iter()
@@ -687,6 +866,10 @@ impl App {
         if k.kind == KeyEventKind::Release {
             return true;
         }
+        if self.input.is_some() {
+            self.search_key(k);
+            return true;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let half = (self.view_rows() / 2).max(1) as isize;
         let full = self.view_rows().saturating_sub(2).max(1) as isize;
@@ -712,6 +895,16 @@ impl App {
             KeyCode::Char('l') => self.hscroll_by(hstep),
             KeyCode::Left if wide => self.hscroll_by(-hstep),
             KeyCode::Right if wide => self.hscroll_by(hstep),
+            KeyCode::Char('/') => self.begin_search(),
+            // With a search on, n and N go through its matches, and Esc
+            // turns it off. J and K always turn pages.
+            KeyCode::Char('n') if self.search.active() => self.step_match(false),
+            KeyCode::Char('N') if self.search.active() => self.step_match(true),
+            KeyCode::Esc if self.search.active() => {
+                self.search.clear();
+                self.relayout();
+                self.dirty = true;
+            }
             KeyCode::Char('n') | KeyCode::Char('J') | KeyCode::Right => self.goto_page(self.current_page() + 1),
             KeyCode::Char('p') | KeyCode::Char('K') | KeyCode::Left => {
                 self.goto_page(self.current_page().saturating_sub(1))
@@ -827,6 +1020,27 @@ fn image_mask(frame: &Frame, scale: f64, pw: u32, ph: u32) -> Option<Vec<bool>> 
         }
     }
     Some(mask)
+}
+
+/// Tint the boxes of search matches on a rendered page: yellow, and orange
+/// for the current match.
+fn paint_highlights(rgb: &mut [u8], w: u32, h: u32, scale: f64, marks: impl Iterator<Item = (Rect, bool)>) {
+    for ([l, t, r, b], current) in marks {
+        let px = |v: f64, max: u32| ((v * scale).round().max(0.0) as u32).min(max);
+        // A pixel of room around the text.
+        let (x0, x1) = (px(l, w).saturating_sub(1), (px(r, w) + 1).min(w));
+        let (y0, y1) = (px(t, h).saturating_sub(1), (px(b, h) + 1).min(h));
+        let (color, alpha): ([u8; 3], u16) = if current { ([255, 140, 0], 140) } else { ([255, 220, 0], 110) };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = ((y * w + x) * 3) as usize;
+                for c in 0..3 {
+                    let v = rgb[d + c] as u16;
+                    rgb[d + c] = ((v * (255 - alpha) + color[c] as u16 * alpha) / 255) as u8;
+                }
+            }
+        }
+    }
 }
 
 /// The bounding boxes of a frame's images on the page, cut to the clipped
@@ -976,6 +1190,8 @@ fn start(args: &Args) -> anyhow::Result<()> {
         overlaid: HashSet::new(),
         placeholder: false,
         error_rows: 0,
+        search: Search::default(),
+        input: None,
         dirty: true,
     };
     if app.main != open {
@@ -1096,4 +1312,73 @@ fn restore() {
     let _ = stdout.write_all(b"\x1b[?7h");
     let _ = execute!(stdout, event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compile a small document, search it, and write the first page with
+    /// its highlights to $REX_TYPST_PNG when that's set, to look at.
+    #[test]
+    fn search_finds_and_highlights() {
+        let dir = std::env::temp_dir().join(format!("rex-typst-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("main.typ");
+        std::fs::write(
+            &main,
+            "#set page(width: 12cm, height: auto, margin: 1cm)\n\
+             = Fish and ships\n\
+             The first fish swam. A #text(fill: blue)[Fish] in a\n\
+             #rotate(90deg)[fish] box, and the efficient fisherman.\n\
+             $ \"fish\" + x $\n\
+             #pagebreak()\n\
+             Ships and more fish across the page break.",
+        )
+        .unwrap();
+        let world = TypstWorld::new(dir.clone(), &main).unwrap();
+        let doc = typst::compile::<PagedDocument>(&world).output.unwrap();
+        let hashes: Vec<u128> = doc.pages().iter().map(hash128).collect();
+
+        let mut s = Search::default();
+        s.run(Some(&doc), &hashes, "fish");
+        // fish ×7 on page 1 (heading, first, Fish, rotated, fisherman, math),
+        // counted below; one on page 2.
+        let per_page = |p| s.matches.iter().filter(|m| m.page == p).count();
+        assert_eq!(per_page(1), 1, "page 2");
+        assert!(per_page(0) >= 5, "page 1 has {}", per_page(0));
+        // Smartcase: a capital makes it exact.
+        s.run(Some(&doc), &hashes, "Fish");
+        assert_eq!(s.matches.len(), 2, "heading and the blue one");
+        // A query across a run boundary and a ligature ("ffi" in efficient).
+        s.run(Some(&doc), &hashes, "efficient fisher");
+        assert_eq!(s.matches.len(), 1);
+        s.run(Some(&doc), &hashes, "and more");
+        assert_eq!(s.matches.len(), 1);
+        assert_eq!(s.matches[0].page, 1);
+        s.run(Some(&doc), &hashes, "zebra");
+        assert!(s.matches.is_empty());
+
+        if let Ok(out) = std::env::var("REX_TYPST_PNG") {
+            s.run(Some(&doc), &hashes, "fish");
+            s.current = Some(1);
+            let scale = 3.0;
+            let page = &doc.pages()[0];
+            let pm = typst_render::render(page, &typst_render::RenderOptions { pixel_per_pt: Scalar::new(scale), render_bleed: false });
+            let (w, h) = (pm.width(), pm.height());
+            let mut rgb: Vec<u8> = pm.data().chunks(4).flat_map(|p| [0, 1, 2].map(|c| p[c].saturating_add(255 - p[3]))).collect();
+            paint_highlights(&mut rgb, w, h, scale, s.highlights(0));
+            let pm2 = tiny_skia_pixmap(w, h, &rgb);
+            pm2.save_png(&out).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn tiny_skia_pixmap(w: u32, h: u32, rgb: &[u8]) -> tiny_skia::Pixmap {
+        let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+        for (d, s) in pm.data_mut().chunks_mut(4).zip(rgb.chunks(3)) {
+            d.copy_from_slice(&[s[0], s[1], s[2], 255]);
+        }
+        pm
+    }
 }
