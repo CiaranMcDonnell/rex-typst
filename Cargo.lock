@@ -2175,6 +2175,7 @@ dependencies = [
  "clap",
  "crossterm",
  "flate2",
+ "libc",
  "notify",
  "rmpv",
  "serde_json",

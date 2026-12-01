@@ -15,7 +15,8 @@ server is on another machine.
 - **Follows your cursor** in Neovim, optionally keeping it centered in the preview.
 - **Zoom** in and out, and scroll sideways when the page is wider than the pane.
 - **Search** the rendered document with `/`: matches are highlighted on the pages as you
-  type, and `n` `N` step through them.
+  type, and `n` `N` step through them. Or search from Rex's command palette and pick a
+  match from the list.
 - **Incremental**: the Typst compiler (0.15) is built in and keeps running, so a change
   recompiles only what it touched, and only redrawn pages are sent to the terminal.
 - Compile errors show under the preview and in Rex's status.
@@ -102,6 +103,7 @@ Actions, also in the command palette under **Typst**:
 | `typst_center` | keep the cursor centered in the preview, on or off |
 | `typst_goto_error` | jump the editor to the next error, or warning when there are none |
 | `typst_zoom_in`, `typst_zoom_out`, `typst_zoom_reset` | zoom the preview |
+| `typst_search` | search the preview from the command palette and pick a match (see below) |
 
 To drive the preview from the editor, bind the actions you use, for example:
 
@@ -179,6 +181,15 @@ whole cells, compressed, and uploaded once; scrolling only moves placements, sho
 visible part of each page. Pages are kept in the terminal up to `image_mb`; past that the
 ones furthest from the view are freed and rendered again when they come back, since
 terminals (Rex's iPad app among them) limit how much image data a pane can hold.
+
+`typst_search` asks for the text in the command palette, highlights the matches in the
+preview, and lists them with their page and the text around them; pick one to go there,
+or press escape to put the preview back. `rex do typst_search query=…` searches without
+asking. Palette questions need a Rex app that can show them (Rex for Mac 0.1.0-preview.32
+or later, with a server at API revision 17 or later); where the app can't, such as Rex for
+Windows for now, the action opens the preview's `/` search instead. The action talks to
+the running preview over a socket in `/tmp/rex-typst-UID/`, with `rex-typst --remote PID
+REQUEST`.
 
 Search reads the text and glyph positions from the laid-out pages, so it finds what the
 document shows (headings, math text, generated content) rather than the source. Case is

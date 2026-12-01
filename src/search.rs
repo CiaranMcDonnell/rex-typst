@@ -21,6 +21,10 @@ struct PageText {
 pub struct Match {
     pub page: usize,
     pub rects: Vec<Rect>,
+    /// Where it is in the page's text, for its snippet.
+    hash: u128,
+    at: usize,
+    len: usize,
 }
 
 #[derive(Default)]
@@ -71,7 +75,7 @@ impl Search {
                 if hay[at..at + needle.len()] == needle[..] {
                     let rects = merge(text.boxes[at..at + needle.len()].iter().flatten().copied());
                     if !rects.is_empty() {
-                        self.matches.push(Match { page: i, rects });
+                        self.matches.push(Match { page: i, rects, hash, at, len: needle.len() });
                     }
                     at += needle.len();
                 } else {
@@ -83,6 +87,36 @@ impl Search {
             Some(c) if !self.matches.is_empty() => Some(c.min(self.matches.len() - 1)),
             _ => None,
         };
+    }
+
+    /// The text around a match, on one line, to list it by.
+    pub fn snippet(&self, m: &Match) -> String {
+        const BEFORE: usize = 30;
+        const AFTER: usize = 60;
+        let Some(text) = self.texts.get(&m.hash) else { return String::new() };
+        let chars = &text.chars;
+        let mut start = m.at.saturating_sub(BEFORE);
+        let mut end = (m.at + m.len + AFTER).min(chars.len());
+        // Start and end on word boundaries when there's one near.
+        if start > 0 {
+            if let Some(p) = chars[start..m.at].iter().position(|&c| c == ' ') {
+                start += p + 1;
+            }
+        }
+        if end < chars.len() {
+            if let Some(p) = chars[m.at + m.len..end].iter().rposition(|&c| c == ' ') {
+                end = m.at + m.len + p;
+            }
+        }
+        let mut out = String::new();
+        if start > 0 {
+            out.push('…');
+        }
+        out.extend(&chars[start..end]);
+        if end < chars.len() {
+            out.push('…');
+        }
+        out
     }
 
     /// What a page's highlights look like, to key its rendered image by.

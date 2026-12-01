@@ -3,6 +3,7 @@
 mod editor;
 mod kitty;
 mod project;
+mod remote;
 mod search;
 mod world;
 
@@ -72,6 +73,10 @@ struct Args {
     /// back. Pages on screen are always kept.
     #[arg(long, default_value_t = 40, value_name = "MB")]
     image_mb: usize,
+    /// Send a JSON request to the running preview with process ID PID, print
+    /// its reply, and exit. The Lua module's palette search uses it.
+    #[arg(long, num_args = 2, value_names = ["PID", "REQUEST"])]
+    remote: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -212,6 +217,8 @@ struct App {
     search: Search,
     /// Typing a search query.
     input: Option<Input>,
+    /// What to put back if the palette search is cancelled.
+    remote_saved: Option<Input>,
     dirty: bool,
 }
 
@@ -578,6 +585,92 @@ impl App {
         }
     }
 
+    /// Answer a request from the socket. See remote.rs.
+    ///
+    /// - `{"op": "state"}`: the search query, to start the palette with.
+    /// - `{"op": "search", "query": Q}`: search and show the first match from
+    ///   the view, keeping what was there for `cancel`. The reply lists the
+    ///   matches, up to `limit`, with their page and the text around them.
+    /// - `{"op": "goto", "index": I}`: show match I and keep the search.
+    /// - `{"op": "cancel"}`: put back the search and view from before.
+    fn remote(&mut self, body: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match op {
+            "state" => json!({ "query": self.search.query, "matches": self.search.matches.len() }),
+            "search" => {
+                let Some(query) = body.get("query").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "search needs a query" });
+                };
+                let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
+                // A search typed in the pane gives way to this one.
+                if let Some(input) = self.input.take() {
+                    self.search.current = input.prev_current;
+                    self.search.query = input.prev_query;
+                }
+                if self.remote_saved.is_none() {
+                    self.remote_saved = Some(Input {
+                        text: String::new(),
+                        prev_query: self.search.query.clone(),
+                        prev_current: self.search.current,
+                        scroll: self.scroll,
+                        hscroll: self.hscroll,
+                    });
+                }
+                self.input = self.remote_saved.as_ref().map(|s| Input {
+                    text: query.to_string(),
+                    prev_query: s.prev_query.clone(),
+                    prev_current: s.prev_current,
+                    scroll: s.scroll,
+                    hscroll: s.hscroll,
+                });
+                self.search_typed();
+                self.input = None;
+                if self.search.matches.is_empty() {
+                    self.restore_remote();
+                    self.notify(format!("no matches for {query}"));
+                    return json!({ "query": query, "total": 0, "current": null, "matches": [] });
+                }
+                let matches: Vec<_> = self
+                    .search
+                    .matches
+                    .iter()
+                    .take(limit)
+                    .map(|m| json!({ "page": m.page + 1, "text": self.search.snippet(m) }))
+                    .collect();
+                json!({
+                    "query": query,
+                    "total": self.search.matches.len(),
+                    "current": self.search.current,
+                    "matches": matches,
+                })
+            }
+            "goto" => {
+                let i = body.get("index").and_then(|v| v.as_u64()).map(|i| i as usize);
+                self.remote_saved = None;
+                match i.filter(|&i| i < self.search.matches.len()) {
+                    Some(i) => {
+                        self.goto_match(i);
+                        json!({ "ok": true })
+                    }
+                    None => json!({ "error": "no such match" }),
+                }
+            }
+            "cancel" => {
+                self.restore_remote();
+                json!({ "ok": true })
+            }
+            _ => json!({ "error": format!("unknown op {op:?}") }),
+        }
+    }
+
+    fn restore_remote(&mut self) {
+        if let Some(saved) = self.remote_saved.take() {
+            self.input = Some(saved);
+            self.cancel_search();
+        }
+    }
+
     fn goto_page(&mut self, page: usize) {
         if let Some(s) = self.slots.get(page) {
             self.scroll = s.top;
@@ -750,7 +843,7 @@ impl App {
         if let Some(input) = &self.input {
             let n = self.search.matches.len();
             let count = match (n, self.search.current) {
-                (0, _) if input.text.is_empty() => String::new(),
+                _ if input.text.is_empty() => String::new(),
                 (0, _) => "  \x1b[31mno matches\x1b[0m".to_string(),
                 (n, Some(c)) => format!("  \x1b[2m{}/{n}\x1b[0m", c + 1),
                 (n, None) => format!("  \x1b[2m{n}\x1b[0m"),
@@ -1109,6 +1202,17 @@ fn pick_file(args: &Args, editor: &mut Editor) -> anyhow::Result<PathBuf> {
 
 fn main() {
     let args = Args::parse();
+    if let Some(r) = &args.remote {
+        let result = match r[0].parse::<u32>() {
+            Ok(pid) => remote::client(pid, &r[1]),
+            Err(_) => Err(anyhow::anyhow!("{} isn't a process ID", r[0])),
+        };
+        if let Err(err) = result {
+            eprintln!("rex-typst: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(err) = start(&args) {
         restore();
         eprintln!("\x1b[31mrex-typst: {err:#}\x1b[0m");
@@ -1192,12 +1296,17 @@ fn start(args: &Args) -> anyhow::Result<()> {
         error_rows: 0,
         search: Search::default(),
         input: None,
+        remote_saved: None,
         dirty: true,
     };
     if app.main != open {
         app.notify(format!("previewing {}, which includes {}", file_name(&app.main), file_name(&open)));
     }
-    let result = run(&mut app, &editor_rx, &fs_rx);
+    let (_listener, remote_rx) = match remote::listen() {
+        Some((l, rx)) => (Some(l), Some(rx)),
+        None => (None, None),
+    };
+    let result = run(&mut app, &editor_rx, &fs_rx, remote_rx.as_ref());
     restore();
     program_status("clear", "");
     result
@@ -1207,6 +1316,7 @@ fn run(
     app: &mut App,
     editor_rx: &Receiver<FromEditor>,
     fs_rx: &Receiver<notify::Result<notify::Event>>,
+    remote_rx: Option<&Receiver<remote::Request>>,
 ) -> anyhow::Result<()> {
     app.draw()?;
     app.compile();
@@ -1278,6 +1388,12 @@ fn run(
             if app.follow {
                 app.on_cursor(&path, line, col);
             }
+        }
+
+        // Requests from Rex actions.
+        while let Some(req) = remote_rx.and_then(|rx| rx.try_recv().ok()) {
+            let reply = app.remote(&req.body);
+            let _ = req.reply.send(reply);
         }
 
         // Saved files.
