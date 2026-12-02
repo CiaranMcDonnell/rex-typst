@@ -21,6 +21,8 @@
 --   follow     scroll to the editor's cursor (default true)
 --   center     keep the editor's cursor in the middle of the preview
 --   focus_editor  focus the editor after a click jumps it (default true)
+--   search_jump   move the editor's cursor to the search match you go to
+--              (default true)
 --   image_mb   megabytes of rendered pages to keep in the pane (default 40)
 --   args       extra arguments for rex-typst, such as { "--root", "~/thesis" }
 
@@ -37,6 +39,7 @@ M.options = {
   follow = true,
   center = false,
   focus_editor = true,
+  search_jump = true,
   image_mb = 40,
   args = {},
 }
@@ -107,6 +110,7 @@ local function command(editor_id, args)
   if not o.follow then cmd[#cmd + 1] = "--no-follow" end
   if o.center then cmd[#cmd + 1] = "--center" end
   if not o.focus_editor then cmd[#cmd + 1] = "--no-focus-editor" end
+  if not o.search_jump then cmd[#cmd + 1] = "--no-search-jump" end
   if o.image_mb then
     cmd[#cmd + 1] = "--image-mb"
     cmd[#cmd + 1] = tostring(o.image_mb)
@@ -182,6 +186,126 @@ local function key_action(keys)
   end
 end
 
+-- Send a request to the running preview and return its decoded reply, or nil
+-- and why. It runs the preview's own binary, which Rex reports for the pane,
+-- so it doesn't depend on the server's PATH.
+local function remote(preview_id, request)
+  local p = rex.block.call(TERMINAL, "process", { block_id = preview_id })
+  local fg = p and (p.foreground or p.child)
+  if not (fg and fg.pid and fg.path) then return nil, "the preview isn't running" end
+  local r, err = rex.exec({ fg.path, "--remote", tostring(fg.pid), rex.json.encode(request) }, { timeout = 20 })
+  if not r then return nil, err end
+  if not r.ok then return nil, (r.stderr ~= "" and r.stderr) or ("exit " .. tostring(r.code)) end
+  local ok, reply = pcall(rex.json.decode, r.stdout)
+  if not ok or type(reply) ~= "table" then return nil, "unreadable reply" end
+  if reply.error then return nil, reply.error end
+  return reply
+end
+
+-- Go to the next or previous match of the preview's search from wherever you
+-- are. It asks the preview rather than typing n or N, which turn the page
+-- when no search is on.
+local function step_action(back)
+  return function(ctx)
+    local preview = locate(ctx)
+    if not preview then fail("no preview is open") end
+    local reply, err = remote(preview.block_id, { op = "step", back = back })
+    if not reply then fail("the preview didn't answer: " .. tostring(err)) end
+    if (reply.total or 0) == 0 then fail("no search is on in the preview") end
+    return { block_id = preview.block_id, matches = reply.total, index = reply.current }
+  end
+end
+
+-- The reasons rex.ui gives when no app could ask, rather than the person
+-- saying no.
+local function cant_ask(why)
+  return why ~= "cancelled" and why ~= "timeout"
+end
+
+-- Search the preview from the command palette: ask for the text, highlight
+-- the matches in the preview, list them to pick from, and show the one
+-- picked. Escape on the list puts the preview back as it was.
+--
+-- Where the palette can't ask (an app without prompts, such as Rex for
+-- Windows for now), the search is typed in the preview instead: with a
+-- query it searches for it, and without one it opens the preview's / prompt.
+function M.search(ctx, args)
+  args = args or {}
+  local preview = locate(ctx)
+  if not preview then fail("no preview is open") end
+  local id = preview.block_id
+  local ui = rex.ui
+
+  local query = args.query
+  if query == nil then
+    if not (ui and ui.input) then
+      press(id, "/")
+      return { block_id = id, typed = true }
+    end
+    local state = remote(id, { op = "state" })
+    local q, why = ui.input{
+      title = "Search the preview",
+      placeholder = "Text in the document",
+      value = state and state.query or nil,
+      confirm = "Search",
+    }
+    if q == nil then
+      if cant_ask(why) then
+        press(id, "/")
+        return { block_id = id, typed = true, reason = why }
+      end
+      return { block_id = id, cancelled = true }
+    end
+    query = q
+  end
+  if query == "" then return { block_id = id, cancelled = true } end
+
+  local found, err = remote(id, { op = "search", query = query, limit = 2000 })
+  if not found then
+    -- A preview from before the palette search, or one that can't listen:
+    -- type the search into it.
+    rex.log("info", "rex-typst: typing the search, the preview didn't answer: " .. tostring(err))
+    press(id, "/" .. query .. "\r")
+    return { block_id = id, typed = true }
+  end
+  local total = found.total or 0
+  if total == 0 then return { block_id = id, matches = 0 } end
+  if total == 1 or not (ui and ui.pick) then
+    remote(id, { op = "goto", index = found.current or 0 })
+    return { block_id = id, matches = total }
+  end
+
+  local items = {}
+  for i, m in ipairs(found.matches) do
+    items[i] = {
+      id = tostring(i - 1),
+      title = m.text,
+      subtitle = "page " .. tostring(m.page),
+      detail = tostring(i) .. "/" .. tostring(total),
+      icon = "document",
+    }
+  end
+  local shown = #items < total and (" (the first " .. #items .. ")") or ""
+  local pick, why = ui.pick{
+    title = tostring(total) .. " matches for “" .. query .. "”" .. shown,
+    placeholder = "Filter the matches",
+    confirm = "Go to match",
+    items = items,
+  }
+  if pick == nil then
+    -- No app could show the list: keep the search, at its first match, for
+    -- n and N in the preview.
+    if cant_ask(why) then
+      remote(id, { op = "goto", index = found.current or 0 })
+      return { block_id = id, matches = total, reason = why }
+    end
+    remote(id, { op = "cancel" })
+    return { block_id = id, cancelled = true }
+  end
+  remote(id, { op = "goto", index = tonumber(pick) })
+  return { block_id = id, matches = total, index = tonumber(pick) }
+end
+
 function M.setup(opts)
   for k, v in pairs(opts or {}) do
     if M.options[k] == nil then
@@ -206,8 +330,8 @@ function M.setup(opts)
     function(ctx, args) return M.open(ctx, args) end, { file = "string?", placement = "string?" })
   action("typst_close", "Typst: Close Preview", "Close the preview.",
     function(ctx) return M.close(ctx) end)
-  action("typst_next_page", "Typst: Next Page", "Scroll the preview to the next page.", key_action("n"))
-  action("typst_prev_page", "Typst: Previous Page", "Scroll the preview to the previous page.", key_action("p"))
+  action("typst_next_page", "Typst: Next Page", "Scroll the preview to the next page.", key_action("J"))
+  action("typst_prev_page", "Typst: Previous Page", "Scroll the preview to the previous page.", key_action("K"))
   action("typst_fit", "Typst: Toggle Fit Width / Page", "Fit the page width, or whole pages.", key_action("w"))
   action("typst_dark", "Typst: Toggle Dark Preview", "Invert the preview's colors.", key_action("i"))
   action("typst_dark_images", "Typst: Toggle Dark Images",
@@ -219,6 +343,11 @@ function M.setup(opts)
   action("typst_goto_error", "Typst: Go to Error",
     "Jump the editor to the next compile error, or warning when there are none.", key_action("e"))
   action("typst_zoom_reset", "Typst: Reset Zoom", "Zoom the preview back to the fit.", key_action("0"))
+  action("typst_search", "Typst: Search Preview…",
+    "Find text in the preview and pick a match to go to. Then n and N in the preview step through them.",
+    function(ctx, args) return M.search(ctx, args) end, { query = "string?" })
+  action("typst_next_match", "Typst: Next Match", "Go to the next match of the preview's search.", step_action(false))
+  action("typst_prev_match", "Typst: Previous Match", "Go to the previous match of the preview's search.", step_action(true))
   return M
 end
 

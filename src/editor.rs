@@ -27,8 +27,8 @@ pub struct Snapshot {
     pub modified: bool,
     /// The buffer's text, when it changed since the last snapshot.
     pub text: Option<String>,
-    /// The cursor is where a click just sent it, so the preview shouldn't
-    /// scroll to it.
+    /// Neovim says this report comes from a jump we sent, not from the user
+    /// moving the cursor, so the preview shouldn't scroll to it.
     pub jumped: bool,
 }
 
@@ -43,8 +43,19 @@ pub enum FromEditor {
     Status(String),
 }
 
+/// Why the editor is asked to jump.
+#[derive(Clone, Copy, PartialEq)]
+enum Jump {
+    /// The user pointed at a spot and wants to be there: focus the editor,
+    /// type into its pane if there's no link, and say so if it fails.
+    Click,
+    /// The editor keeps up with the preview, maybe on every keypress, so
+    /// only over the Neovim link, and quietly.
+    Follow,
+}
+
 enum Input {
-    Goto(PathBuf, usize, usize),
+    Goto(PathBuf, usize, usize, Jump),
     /// A message from Neovim, on connection `conn`.
     Rpc(u64, Value),
     /// Connection `conn` closed.
@@ -59,20 +70,39 @@ pub struct EditorLink {
 impl EditorLink {
     /// Jump to a 1-based line and 1-based byte column.
     pub fn goto(&self, path: PathBuf, line: usize, col: usize) {
-        let _ = self.tx.send(Input::Goto(path, line, col));
+        let _ = self.tx.send(Input::Goto(path, line, col, Jump::Click));
+    }
+
+    /// Jump like `goto`, but leave the focus where it is and do nothing
+    /// without the Neovim link, for a jump the preview makes while its keys
+    /// are still in use.
+    pub fn show(&self, path: PathBuf, line: usize, col: usize) {
+        let _ = self.tx.send(Input::Goto(path, line, col, Jump::Follow));
     }
 }
 
 /// Installed in Neovim on connect, with our channel id as its argument. It
 /// removes itself once the channel is gone.
+///
+/// Jumps go through the function it leaves in `rex_typst[chan]`, so that
+/// Neovim itself can tell which cursor reports they cause. Only it knows:
+/// a jump into another buffer reports that buffer's old cursor first, the
+/// cursor can land beside where it was sent, and reports of two quick jumps
+/// arrive in any mix.
 const ATTACH_LUA: &str = r#"
 local chan = ...
 local group = vim.api.nvim_create_augroup("rex_typst_" .. chan, { clear = true })
+_G.rex_typst = _G.rex_typst or {}
 -- The changedtick whose text each buffer last sent.
 local sent = {}
+-- A jump is running, so every report is its doing.
+local jumping = false
+-- The buffer and cursor the last jump ended on, until the cursor leaves.
+local landed = nil
 local function notify(...)
   if not pcall(vim.rpcnotify, chan, ...) then
     pcall(vim.api.nvim_del_augroup_by_id, group)
+    _G.rex_typst[chan] = nil
   end
 end
 local function typst(buf)
@@ -80,8 +110,11 @@ local function typst(buf)
 end
 local function state()
   local buf = vim.api.nvim_get_current_buf()
-  if not typst(buf) then return end
   local pos = vim.api.nvim_win_get_cursor(0)
+  if landed and not (landed[1] == buf and landed[2] == pos[1] and landed[3] == pos[2]) then
+    landed = nil
+  end
+  if not typst(buf) then return end
   local modified = vim.bo[buf].modified
   local text = vim.NIL
   if not modified then
@@ -93,7 +126,8 @@ local function state()
       text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     end
   end
-  notify("rex_typst_state", vim.api.nvim_buf_get_name(buf), pos[1], pos[2] + 1, modified, text)
+  local jumped = jumping or landed ~= nil
+  notify("rex_typst_state", vim.api.nvim_buf_get_name(buf), pos[1], pos[2] + 1, modified, text, jumped)
 end
 local function clean(ev)
   if not typst(ev.buf) then return end
@@ -108,18 +142,36 @@ vim.api.nvim_create_autocmd(
 vim.api.nvim_create_autocmd(
   { "BufWritePost", "BufModifiedSet", "BufUnload", "FileChangedShellPost" },
   { group = group, callback = function(ev) clean(ev) end })
+_G.rex_typst[chan] = function(path, line, col)
+  jumping = true
+  local ok, err = pcall(function()
+    vim.cmd("drop " .. vim.fn.fnameescape(path))
+    -- Not nvim_win_set_cursor, which refuses a line past the end and
+    -- leaves a column inside a character to be corrected later.
+    vim.fn.cursor(line, math.max(1, col))
+  end)
+  jumping = false
+  -- Where the cursor really is: Neovim may have put it beside the target.
+  local pos = vim.api.nvim_win_get_cursor(0)
+  landed = { vim.api.nvim_get_current_buf(), pos[1], pos[2] }
+  if not ok then error(err, 0) end
+end
 state()
 "#;
 
+/// Jump through the function `ATTACH_LUA` installed for our channel.
 const GOTO_LUA: &str = r#"
-local path, line, col = ...
-vim.cmd("drop " .. vim.fn.fnameescape(path))
-pcall(vim.api.nvim_win_set_cursor, 0, { line, col - 1 })
+local chan, path, line, col = ...
+local jump = (_G.rex_typst or {})[chan]
+if not jump then error("rex-typst isn't attached", 0) end
+jump(path, line, col)
 "#;
 
 /// A msgpack-RPC connection to Neovim.
 struct Rpc {
     stream: UnixStream,
+    /// Neovim's id for this connection, which names our state there.
+    chan: u64,
     next_id: u64,
     /// Notifications that arrived while `call` waited for an answer.
     pending: Vec<Value>,
@@ -132,10 +184,10 @@ impl Rpc {
         let stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
-        let mut rpc = Self { stream, next_id: 0, pending: Vec::new() };
+        let mut rpc = Self { stream, chan: 0, next_id: 0, pending: Vec::new() };
         let info = rpc.call("nvim_get_api_info", vec![])?;
-        let chan = info.as_array().and_then(|a| a.first()).and_then(Value::as_u64).ok_or("no channel id")?;
-        rpc.call("nvim_exec_lua", vec![ATTACH_LUA.into(), Value::Array(vec![chan.into()])])?;
+        rpc.chan = info.as_array().and_then(|a| a.first()).and_then(Value::as_u64).ok_or("no channel id")?;
+        rpc.call("nvim_exec_lua", vec![ATTACH_LUA.into(), Value::Array(vec![rpc.chan.into()])])?;
         Ok(rpc)
     }
 
@@ -207,8 +259,6 @@ pub struct Editor {
     conn: u64,
     /// Focus the editor's pane after a jump.
     focus: bool,
-    /// Where the last jump put the cursor, until Neovim reports it.
-    jumped_to: Option<(PathBuf, usize, usize)>,
     /// Jumps Neovim hasn't answered yet.
     gotos: HashSet<u64>,
 }
@@ -225,7 +275,6 @@ impl Editor {
             rpc: None,
             conn: 0,
             focus,
-            jumped_to: None,
             gotos: HashSet::new(),
         };
         e.refresh();
@@ -304,14 +353,27 @@ impl Editor {
         });
     }
 
-    fn goto(&mut self, path: &Path, line: usize, col: usize) -> Result<(), String> {
+    fn goto(&mut self, path: &Path, line: usize, col: usize, kind: Jump) -> Result<(), String> {
         let p = path.to_string_lossy();
         if let Some(rpc) = self.rpc.as_mut() {
-            let args = Value::Array(vec![p.as_ref().into(), line.into(), col.into()]);
-            let id = rpc.send("nvim_exec_lua", vec![GOTO_LUA.into(), args]).map_err(|e| format!("Neovim: {e}"))?;
-            self.gotos.insert(id);
-            self.jumped_to = Some((path.to_path_buf(), line, col));
-            self.focus_pane();
+            let args = Value::Array(vec![rpc.chan.into(), p.as_ref().into(), line.into(), col.into()]);
+            match rpc.send("nvim_exec_lua", vec![GOTO_LUA.into(), args]) {
+                // Only a click waits to report what Neovim made of it: a
+                // follow that Neovim refuses would say so on every match.
+                Ok(id) if kind == Jump::Click => {
+                    self.gotos.insert(id);
+                }
+                Ok(_) => {}
+                // A link that's going away: `Lost` follows.
+                Err(_) if kind == Jump::Follow => return Ok(()),
+                Err(e) => return Err(format!("Neovim: {e}")),
+            };
+            if kind == Jump::Click {
+                self.focus_pane();
+            }
+            return Ok(());
+        }
+        if kind == Jump::Follow {
             return Ok(());
         }
         let keys = match self.name.as_deref() {
@@ -352,12 +414,7 @@ impl Editor {
                 let col = args.get(2).and_then(Value::as_u64).unwrap_or(1) as usize;
                 let modified = args.get(3).and_then(Value::as_bool).unwrap_or(false);
                 let text = args.get(4).and_then(Value::as_str).map(str::to_string);
-                let here = (path, line, col);
-                let jumped = self.jumped_to.as_ref() == Some(&here);
-                if jumped {
-                    self.jumped_to = None;
-                }
-                let (path, line, col) = here;
+                let jumped = args.get(5).and_then(Value::as_bool).unwrap_or(false);
                 FromEditor::Snapshot(Snapshot { path, line, col, modified, text, jumped })
             }
             "rex_typst_clean" => match path(0) {
@@ -382,8 +439,8 @@ impl Editor {
                 // every couple of seconds, for an editor that starts later.
                 let wait = if self.rpc.is_some() { Duration::from_secs(60) } else { Duration::from_secs(2) };
                 match in_rx.recv_timeout(wait) {
-                    Ok(Input::Goto(path, line, col)) => {
-                        if let Err(e) = self.goto(&path, line, col) {
+                    Ok(Input::Goto(path, line, col, kind)) => {
+                        if let Err(e) = self.goto(&path, line, col, kind) {
                             if out_tx.send(FromEditor::Status(format!("→ {e}"))).is_err() {
                                 return;
                             }
@@ -503,7 +560,7 @@ fn find_nvim_socket(pid: u32) -> Option<String> {
             let path = format!("/{name}");
             let answers = UnixStream::connect(&path).is_ok_and(|s| {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-                let mut probe = Rpc { stream: s, next_id: 0, pending: Vec::new() };
+                let mut probe = Rpc { stream: s, chan: 0, next_id: 0, pending: Vec::new() };
                 probe.call("nvim_get_api_info", vec![]).is_ok()
             });
             if answers {

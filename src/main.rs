@@ -3,6 +3,8 @@
 mod editor;
 mod kitty;
 mod project;
+mod remote;
+mod search;
 mod world;
 
 use std::collections::{HashMap, HashSet};
@@ -23,11 +25,13 @@ use typst::WorldExt;
 use typst::diag::{Severity, SourceDiagnostic, Warned};
 use typst::introspection::PagedPosition;
 use typst::layout::{Abs, Frame, FrameItem, Point, Size, Transform};
+use typst::syntax::FileId;
 use typst::utils::{Scalar, hash128};
 use typst_ide::Jump;
 use typst_layout::PagedDocument;
 
 use editor::{Editor, EditorLink, FromEditor};
+use search::Search;
 use world::TypstWorld;
 
 #[derive(Parser)]
@@ -62,6 +66,9 @@ struct Args {
     /// Leave the focus on the preview after a click jumps the editor.
     #[arg(long)]
     no_focus_editor: bool,
+    /// Don't move the editor's cursor to the search match gone to.
+    #[arg(long)]
+    no_search_jump: bool,
     /// Keep the editor's cursor in the middle of the preview.
     #[arg(long)]
     center: bool,
@@ -70,6 +77,10 @@ struct Args {
     /// back. Pages on screen are always kept.
     #[arg(long, default_value_t = 40, value_name = "MB")]
     image_mb: usize,
+    /// Send a JSON request to the running preview with process ID PID, print
+    /// its reply, and exit. The Lua module's palette search uses it.
+    #[arg(long, num_args = 2, value_names = ["PID", "REQUEST"])]
+    remote: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -129,8 +140,36 @@ struct Slot {
 /// A compile error or warning, and where it is.
 struct Problem {
     text: String,
-    /// File, 1-based line, and 1-based byte column.
-    at: Option<(PathBuf, usize, usize)>,
+    at: Option<Place>,
+}
+
+/// A place in a source file: the file, 1-based line, and 1-based byte
+/// column, which is how the editor link counts.
+type Place = (PathBuf, usize, usize);
+
+/// The place of a byte offset in a source file.
+fn place(world: &TypstWorld, id: FileId, offset: usize) -> Option<Place> {
+    let path = world.path(id)?;
+    let source = world.source(id).ok()?;
+    let lines = source.lines();
+    let line = lines.byte_to_line(offset)?;
+    let col = offset - lines.line_to_byte(line)?;
+    Some((path, line + 1, col + 1))
+}
+
+/// The place in the source of the start of a search match. None for text
+/// that no source stands behind, such as page numbers, and for text in a
+/// link, where a click follows the link instead.
+fn match_place(world: &TypstWorld, doc: &PagedDocument, m: &search::Match) -> Option<Place> {
+    let &[l, t, r, b] = m.rects.first()?;
+    let page = NonZeroUsize::new(m.page + 1)?;
+    // Just inside the left edge, and well inside the left half of even a
+    // narrow first glyph: the right half would give the character after it.
+    let point = Point::new(Abs::pt(l + (r - l).min(0.5) / 2.0), Abs::pt((t + b) / 2.0));
+    match typst_ide::jump_from_click(world, doc, &PagedPosition { page, point })? {
+        Jump::File(id, offset) => place(world, id, offset),
+        _ => None,
+    }
 }
 
 /// A rendered page in the terminal's image store.
@@ -138,6 +177,16 @@ struct Image {
     id: u32,
     /// Raw size, which is what the terminal keeps.
     bytes: usize,
+}
+
+/// The search query being typed after `/`, and what to go back to if it's
+/// cancelled.
+struct Input {
+    text: String,
+    prev_query: String,
+    prev_current: Option<usize>,
+    scroll: usize,
+    hscroll: usize,
 }
 
 /// Gap between pages, in rows.
@@ -171,6 +220,8 @@ struct App {
     /// Invert images along with the rest, when inverting.
     invert_images: bool,
     follow: bool,
+    /// Move the editor's cursor to the search match gone to.
+    search_jump: bool,
     /// Keep the editor's cursor in the middle of the view.
     center: bool,
     slots: Vec<Slot>,
@@ -197,6 +248,11 @@ struct App {
     placeholder: bool,
     /// Rows above the status line that hold error text.
     error_rows: usize,
+    search: Search,
+    /// Typing a search query.
+    input: Option<Input>,
+    /// What to put back if the palette search is cancelled.
+    remote_saved: Option<Input>,
     dirty: bool,
 }
 
@@ -235,6 +291,11 @@ impl App {
         if !self.errors.iter().chain(&self.warnings).map(|p| &p.text).eq(old.iter()) {
             self.next_problem = 0;
         }
+        // Find the search again in the new pages, without moving the view.
+        if self.search.active() {
+            let query = self.search.query.clone();
+            self.search.run(self.doc.as_ref(), &self.page_hashes, &query);
+        }
         // Drop memoized results unused for the last 10 compiles, like `typst watch`.
         typst::comemo::evict(10);
         self.update_watches();
@@ -243,20 +304,12 @@ impl App {
     }
 
     fn describe(&self, d: &SourceDiagnostic) -> Problem {
-        let at = d.span.id().and_then(|id| {
-            let path = self.world.path(id)?;
-            let range = self.world.range(d.span)?;
-            let source = self.world.source(id).ok()?;
-            let lines = source.lines();
-            let line = lines.byte_to_line(range.start)?;
-            let col = range.start - lines.line_to_byte(line)?;
-            Some((path, line + 1, col + 1))
-        });
-        let place = at.as_ref().map(|(path, line, _)| {
+        let at = d.span.id().and_then(|id| place(&self.world, id, self.world.range(d.span)?.start));
+        let prefix = at.as_ref().map(|(path, line, _)| {
             let shown = path.strip_prefix(self.world.root()).unwrap_or(path).display().to_string();
             format!("{shown}:{line}: ")
         });
-        Problem { text: format!("{}{}", place.unwrap_or_default(), d.message), at }
+        Problem { text: format!("{}{}", prefix.unwrap_or_default(), d.message), at }
     }
 
     /// Jump the editor to the next error, or warning when there are no
@@ -325,7 +378,8 @@ impl App {
             let h = (page.frame.height().to_pt() * scale).ceil() as u32;
             let cols = w.div_ceil(t.cw).clamp(1, u16::MAX as u32) as u16;
             let rows = h.div_ceil(t.ch).clamp(1, u16::MAX as u32) as u16;
-            let key = hash128(&(self.page_hashes[i], scale.to_bits(), self.invert, self.invert_images, t.cw, t.ch));
+            let marks = self.search.page_key(i);
+            let key = hash128(&(self.page_hashes[i], scale.to_bits(), self.invert, self.invert_images, t.cw, t.ch, marks));
             self.slots.push(Slot { top, cols, rows, col: 0, scale, key });
             top += rows as usize + GAP;
         }
@@ -419,6 +473,258 @@ impl App {
         self.slots.iter().rposition(|s| s.top <= probe).unwrap_or(0)
     }
 
+    /// The document row a match starts on.
+    fn match_row(&self, i: usize) -> Option<usize> {
+        let m = self.search.matches.get(i)?;
+        let slot = self.slots.get(m.page)?;
+        Some(slot.top + (m.rects.first()?[1] * slot.scale / self.term.ch as f64) as usize)
+    }
+
+    /// Scroll to a match and make it the current one.
+    fn goto_match(&mut self, i: usize) {
+        let Some(m) = self.search.matches.get(i) else { return };
+        let Some(page) = NonZeroUsize::new(m.page + 1) else { return };
+        let r = m.rects[0];
+        let pos = PagedPosition { page, point: Point::new(Abs::pt(r[0]), Abs::pt(r[1])) };
+        self.search.current = Some(i);
+        self.relayout();
+        self.reveal(&pos, false);
+        self.dirty = true;
+    }
+
+    /// Move the editor's cursor to the source of a match the user went to,
+    /// leaving the focus where it is so `n` and `N` keep working. Not for
+    /// matches only shown along the way, while a query is typed or the
+    /// palette's list is open: the cursor would wander off with every key.
+    /// A match with no place in the source leaves the cursor where it is.
+    fn follow_match(&self, i: usize) {
+        if !self.search_jump {
+            return;
+        }
+        let (Some(doc), Some(m)) = (&self.doc, self.search.matches.get(i)) else { return };
+        if let Some((path, line, col)) = match_place(&self.world, doc, m) {
+            self.editor.show(path, line, col);
+        }
+    }
+
+    /// The first match at or below a row, going round to the first.
+    fn match_from(&self, row: usize) -> Option<usize> {
+        let n = self.search.matches.len();
+        (0..n).find(|&i| self.match_row(i).is_some_and(|r| r >= row)).or((n > 0).then_some(0))
+    }
+
+    /// Start typing a search after `/`.
+    fn begin_search(&mut self) {
+        self.input = Some(Input {
+            text: String::new(),
+            prev_query: self.search.query.clone(),
+            prev_current: self.search.current,
+            scroll: self.scroll,
+            hscroll: self.hscroll,
+        });
+        self.dirty = true;
+    }
+
+    /// Search as the query is typed, from where the view was when `/` was
+    /// pressed.
+    fn search_typed(&mut self) {
+        let Some(input) = &self.input else { return };
+        let (text, scroll, hscroll) = (input.text.clone(), input.scroll, input.hscroll);
+        self.search.current = None;
+        self.search.run(self.doc.as_ref(), &self.page_hashes, &text);
+        self.scroll = scroll;
+        self.hscroll = hscroll;
+        match self.match_from(scroll) {
+            Some(i) => self.goto_match(i),
+            None => {
+                self.relayout();
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Put back the search and view from before `/`.
+    fn cancel_search(&mut self) {
+        let Some(input) = self.input.take() else { return };
+        self.search.current = None;
+        self.search.run(self.doc.as_ref(), &self.page_hashes, &input.prev_query);
+        self.search.current = input.prev_current.filter(|&c| c < self.search.matches.len());
+        self.scroll = input.scroll;
+        self.hscroll = input.hscroll;
+        self.relayout();
+        self.dirty = true;
+    }
+
+    fn finish_search(&mut self) {
+        // Enter on its own searches for the last query again, as in Vim.
+        if let Some(input) = self.input.as_mut().filter(|i| i.text.is_empty() && !i.prev_query.is_empty()) {
+            input.text = input.prev_query.clone();
+            self.search_typed();
+        }
+        if self.search.active() && self.search.matches.is_empty() {
+            // Keep the search there was, so a typo doesn't lose it.
+            let q = self.search.query.clone();
+            self.cancel_search();
+            self.notify(format!("no matches for {q}"));
+            return;
+        }
+        self.input = None;
+        if !self.search.active() {
+            self.relayout();
+        } else if let Some(i) = self.search.current {
+            self.follow_match(i);
+        }
+        self.dirty = true;
+    }
+
+    /// Go to the next match, or the previous with `back`, going round.
+    fn step_match(&mut self, back: bool) {
+        let n = self.search.matches.len();
+        if n == 0 {
+            return;
+        }
+        let i = match self.search.current {
+            Some(c) if back => (c + n - 1) % n,
+            Some(c) => (c + 1) % n,
+            None => self.match_from(self.scroll).unwrap_or(0),
+        };
+        let wrapped = self.search.current.is_some_and(|c| if back { i > c } else { i < c });
+        self.goto_match(i);
+        self.follow_match(i);
+        if wrapped {
+            self.notify(if back { "search hit the top, went on from the bottom" } else { "search hit the bottom, went on from the top" });
+        }
+    }
+
+    /// A key while typing a search.
+    fn search_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(input) = &mut self.input else { return };
+        match k.code {
+            KeyCode::Esc => self.cancel_search(),
+            KeyCode::Char('c') | KeyCode::Char('g') if ctrl => self.cancel_search(),
+            KeyCode::Enter => self.finish_search(),
+            KeyCode::Backspace if input.text.is_empty() => self.cancel_search(),
+            KeyCode::Backspace => {
+                input.text.pop();
+                self.search_typed();
+            }
+            KeyCode::Char('u') if ctrl => {
+                input.text.clear();
+                self.search_typed();
+            }
+            KeyCode::Char('w') if ctrl => {
+                let t = input.text.trim_end().len();
+                let cut = input.text[..t].rfind(char::is_whitespace).map_or(0, |p| p + 1);
+                input.text.truncate(cut);
+                self.search_typed();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                input.text.push(c);
+                self.search_typed();
+            }
+            _ => {}
+        }
+    }
+
+    /// Answer a request from the socket. See remote.rs.
+    ///
+    /// - `{"op": "state"}`: the search query, to start the palette with.
+    /// - `{"op": "search", "query": Q}`: search and show the first match from
+    ///   the view, keeping what was there for `cancel`. The reply lists the
+    ///   matches, up to `limit`, with their page and the text around them.
+    /// - `{"op": "goto", "index": I}`: show match I and keep the search.
+    /// - `{"op": "step", "back": B}`: go to the next match, or the previous
+    ///   with `back`, as `n` and `N` do. With no search on, it does nothing
+    ///   and says so with a total of 0, where the keys would turn the page.
+    /// - `{"op": "cancel"}`: put back the search and view from before.
+    fn remote(&mut self, body: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match op {
+            "state" => json!({ "query": self.search.query, "matches": self.search.matches.len() }),
+            "search" => {
+                let Some(query) = body.get("query").and_then(|v| v.as_str()) else {
+                    return json!({ "error": "search needs a query" });
+                };
+                let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
+                // A search typed in the pane gives way to this one.
+                if let Some(input) = self.input.take() {
+                    self.search.current = input.prev_current;
+                    self.search.query = input.prev_query;
+                }
+                if self.remote_saved.is_none() {
+                    self.remote_saved = Some(Input {
+                        text: String::new(),
+                        prev_query: self.search.query.clone(),
+                        prev_current: self.search.current,
+                        scroll: self.scroll,
+                        hscroll: self.hscroll,
+                    });
+                }
+                self.input = self.remote_saved.as_ref().map(|s| Input {
+                    text: query.to_string(),
+                    prev_query: s.prev_query.clone(),
+                    prev_current: s.prev_current,
+                    scroll: s.scroll,
+                    hscroll: s.hscroll,
+                });
+                self.search_typed();
+                self.input = None;
+                if self.search.matches.is_empty() {
+                    self.restore_remote();
+                    self.notify(format!("no matches for {query}"));
+                    return json!({ "query": query, "total": 0, "current": null, "matches": [] });
+                }
+                let matches: Vec<_> = self
+                    .search
+                    .matches
+                    .iter()
+                    .take(limit)
+                    .map(|m| json!({ "page": m.page + 1, "text": self.search.snippet(m) }))
+                    .collect();
+                json!({
+                    "query": query,
+                    "total": self.search.matches.len(),
+                    "current": self.search.current,
+                    "matches": matches,
+                })
+            }
+            "goto" => {
+                let i = body.get("index").and_then(|v| v.as_u64()).map(|i| i as usize);
+                self.remote_saved = None;
+                match i.filter(|&i| i < self.search.matches.len()) {
+                    Some(i) => {
+                        self.goto_match(i);
+                        self.follow_match(i);
+                        json!({ "ok": true })
+                    }
+                    None => json!({ "error": "no such match" }),
+                }
+            }
+            "step" => {
+                // Not under a search that's still being typed or picked from.
+                if self.input.is_some() || self.remote_saved.is_some() || self.search.matches.is_empty() {
+                    return json!({ "total": 0, "current": null });
+                }
+                self.step_match(body.get("back").and_then(|v| v.as_bool()).unwrap_or(false));
+                json!({ "total": self.search.matches.len(), "current": self.search.current })
+            }
+            "cancel" => {
+                self.restore_remote();
+                json!({ "ok": true })
+            }
+            _ => json!({ "error": format!("unknown op {op:?}") }),
+        }
+    }
+
+    fn restore_remote(&mut self) {
+        if let Some(saved) = self.remote_saved.take() {
+            self.input = Some(saved);
+            self.cancel_search();
+        }
+    }
+
     fn goto_page(&mut self, page: usize) {
         if let Some(s) = self.slots.get(page) {
             self.scroll = s.top;
@@ -478,6 +784,7 @@ impl App {
                 }
             }
         }
+        paint_highlights(&mut rgb, w, h, slot.scale, self.search.highlights(i));
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         kitty::upload(out, id, w, h, &rgb).ok()?;
@@ -587,6 +894,20 @@ impl App {
 
     fn status_line(&mut self) -> String {
         let cols = self.term.cols as usize;
+        if let Some(input) = &self.input {
+            let n = self.search.matches.len();
+            let count = match (n, self.search.current) {
+                _ if input.text.is_empty() => String::new(),
+                (0, _) => "  \x1b[31mno matches\x1b[0m".to_string(),
+                (n, Some(c)) => format!("  \x1b[2m{}/{n}\x1b[0m", c + 1),
+                (n, None) => format!("  \x1b[2m{n}\x1b[0m"),
+            };
+            // Show the end of a query too long for the line.
+            let room = cols.saturating_sub(16).max(1);
+            let chars: Vec<char> = input.text.chars().filter(|c| !c.is_control()).collect();
+            let shown: String = chars[chars.len().saturating_sub(room)..].iter().collect();
+            return format!(" /{shown}\x1b[7m \x1b[0m{count}");
+        }
         let n = self.slots.len();
         let left = if n > 0 {
             format!(" {}  {}/{n}", file_name(&self.main), self.current_page() + 1)
@@ -629,10 +950,15 @@ impl App {
         if !self.follow {
             flags.push_str("  nofollow");
         }
+        if self.search.active() {
+            let n = self.search.matches.len();
+            let at = self.search.current.map_or(String::new(), |c| format!("{}/", c + 1));
+            flags.push_str(&format!("  /{} {at}{n}", clip(&self.search.query, 20)));
+        }
         let used = left_len + 2 + state_len + flags.chars().count();
         let hint = [
-            "  j/k scroll  +/- zoom  n/p page  w fit  c center  i dark  f follow  q quit",
-            "  j/k scroll  +/- zoom  n/p page  q quit",
+            "  j/k scroll  +/- zoom  n/p page  / search  w fit  c center  i dark  f follow  q quit",
+            "  j/k scroll  +/- zoom  n/p page  / search  q quit",
             "",
         ]
         .into_iter()
@@ -658,11 +984,9 @@ impl App {
         let pos = PagedPosition { page: NonZeroUsize::new(i + 1).unwrap(), point: Point::new(Abs::pt(x), Abs::pt(y)) };
         match typst_ide::jump_from_click(&self.world, doc, &pos) {
             Some(Jump::File(id, offset)) => {
-                let (Some(path), Ok(source)) = (self.world.path(id), self.world.source(id)) else { return };
-                let lines = source.lines();
-                let line = lines.byte_to_line(offset).unwrap_or(0);
-                let col = offset - lines.line_to_byte(line).unwrap_or(0);
-                self.editor.goto(path, line + 1, col + 1);
+                if let Some((path, line, col)) = place(&self.world, id, offset) {
+                    self.editor.goto(path, line, col);
+                }
             }
             Some(Jump::Position(p)) => self.reveal(&p, true),
             Some(Jump::Url(url)) => self.notify(format!("link: {}", url.as_str())),
@@ -685,6 +1009,10 @@ impl App {
     /// Returns false to quit.
     fn key(&mut self, k: KeyEvent) -> bool {
         if k.kind == KeyEventKind::Release {
+            return true;
+        }
+        if self.input.is_some() {
+            self.search_key(k);
             return true;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -712,6 +1040,16 @@ impl App {
             KeyCode::Char('l') => self.hscroll_by(hstep),
             KeyCode::Left if wide => self.hscroll_by(-hstep),
             KeyCode::Right if wide => self.hscroll_by(hstep),
+            KeyCode::Char('/') => self.begin_search(),
+            // With a search on, n and N go through its matches, and Esc
+            // turns it off. J and K always turn pages.
+            KeyCode::Char('n') if self.search.active() => self.step_match(false),
+            KeyCode::Char('N') if self.search.active() => self.step_match(true),
+            KeyCode::Esc if self.search.active() => {
+                self.search.clear();
+                self.relayout();
+                self.dirty = true;
+            }
             KeyCode::Char('n') | KeyCode::Char('J') | KeyCode::Right => self.goto_page(self.current_page() + 1),
             KeyCode::Char('p') | KeyCode::Char('K') | KeyCode::Left => {
                 self.goto_page(self.current_page().saturating_sub(1))
@@ -829,6 +1167,27 @@ fn image_mask(frame: &Frame, scale: f64, pw: u32, ph: u32) -> Option<Vec<bool>> 
     Some(mask)
 }
 
+/// Tint the boxes of search matches on a rendered page: yellow, and orange
+/// for the current match.
+fn paint_highlights(rgb: &mut [u8], w: u32, h: u32, scale: f64, marks: impl Iterator<Item = (Rect, bool)>) {
+    for ([l, t, r, b], current) in marks {
+        let px = |v: f64, max: u32| ((v * scale).round().max(0.0) as u32).min(max);
+        // A pixel of room around the text.
+        let (x0, x1) = (px(l, w).saturating_sub(1), (px(r, w) + 1).min(w));
+        let (y0, y1) = (px(t, h).saturating_sub(1), (px(b, h) + 1).min(h));
+        let (color, alpha): ([u8; 3], u16) = if current { ([255, 140, 0], 140) } else { ([255, 220, 0], 110) };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = ((y * w + x) * 3) as usize;
+                for c in 0..3 {
+                    let v = rgb[d + c] as u16;
+                    rgb[d + c] = ((v * (255 - alpha) + color[c] as u16 * alpha) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
 /// The bounding boxes of a frame's images on the page, cut to the clipped
 /// groups they're in. A rotated image counts as its whole bounding box.
 fn image_rects(frame: &Frame, ts: Transform, clip: Option<Rect>, out: &mut Vec<Rect>) {
@@ -895,6 +1254,17 @@ fn pick_file(args: &Args, editor: &mut Editor) -> anyhow::Result<PathBuf> {
 
 fn main() {
     let args = Args::parse();
+    if let Some(r) = &args.remote {
+        let result = match r[0].parse::<u32>() {
+            Ok(pid) => remote::client(pid, &r[1]),
+            Err(_) => Err(anyhow::anyhow!("{} isn't a process ID", r[0])),
+        };
+        if let Err(err) = result {
+            eprintln!("rex-typst: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(err) = start(&args) {
         restore();
         eprintln!("\x1b[31mrex-typst: {err:#}\x1b[0m");
@@ -959,6 +1329,7 @@ fn start(args: &Args) -> anyhow::Result<()> {
         invert: args.invert,
         invert_images: args.invert_images,
         follow: !args.no_follow,
+        search_jump: !args.no_search_jump,
         center: args.center,
         slots: Vec::new(),
         total_rows: 0,
@@ -976,12 +1347,19 @@ fn start(args: &Args) -> anyhow::Result<()> {
         overlaid: HashSet::new(),
         placeholder: false,
         error_rows: 0,
+        search: Search::default(),
+        input: None,
+        remote_saved: None,
         dirty: true,
     };
     if app.main != open {
         app.notify(format!("previewing {}, which includes {}", file_name(&app.main), file_name(&open)));
     }
-    let result = run(&mut app, &editor_rx, &fs_rx);
+    let (_listener, remote_rx) = match remote::listen() {
+        Some((l, rx)) => (Some(l), Some(rx)),
+        None => (None, None),
+    };
+    let result = run(&mut app, &editor_rx, &fs_rx, remote_rx.as_ref());
     restore();
     program_status("clear", "");
     result
@@ -991,6 +1369,7 @@ fn run(
     app: &mut App,
     editor_rx: &Receiver<FromEditor>,
     fs_rx: &Receiver<notify::Result<notify::Event>>,
+    remote_rx: Option<&Receiver<remote::Request>>,
 ) -> anyhow::Result<()> {
     app.draw()?;
     app.compile();
@@ -1064,6 +1443,12 @@ fn run(
             }
         }
 
+        // Requests from Rex actions.
+        while let Some(req) = remote_rx.and_then(|rx| rx.try_recv().ok()) {
+            let reply = app.remote(&req.body);
+            let _ = req.reply.send(reply);
+        }
+
         // Saved files.
         while let Ok(ev) = fs_rx.try_recv() {
             if let Ok(ev) = ev {
@@ -1096,4 +1481,115 @@ fn restore() {
     let _ = stdout.write_all(b"\x1b[?7h");
     let _ = execute!(stdout, event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small document compiled in a directory of its own, with its page
+    /// hashes. `name` keeps tests running side by side apart.
+    fn sample(name: &str) -> (PathBuf, TypstWorld, PagedDocument, Vec<u128>) {
+        let dir = std::env::temp_dir().join(format!("rex-typst-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("main.typ");
+        std::fs::write(
+            &main,
+            "#set page(width: 12cm, height: auto, margin: 1cm, numbering: \"1\")\n\
+             = Fish and ships\n\
+             The first fish swam. A #text(fill: blue)[Fish] in a\n\
+             #rotate(90deg)[fish] box, and the efficient fisherman.\n\
+             $ \"fish\" + x $\n\
+             #pagebreak()\n\
+             Ships and more fish across the page break. Naïve otter. \
+             #link(\"https://example.com\")[A walrus.]",
+        )
+        .unwrap();
+        let world = TypstWorld::new(dir.clone(), &main).unwrap();
+        let doc = typst::compile::<PagedDocument>(&world).output.unwrap();
+        let hashes: Vec<u128> = doc.pages().iter().map(hash128).collect();
+        (dir, world, doc, hashes)
+    }
+
+    /// Compile a small document, search it, and write the first page with
+    /// its highlights to $REX_TYPST_PNG when that's set, to look at.
+    #[test]
+    fn search_finds_and_highlights() {
+        let (dir, _world, doc, hashes) = sample("search");
+
+        let mut s = Search::default();
+        s.run(Some(&doc), &hashes, "fish");
+        // fish ×7 on page 1 (heading, first, Fish, rotated, fisherman, math),
+        // counted below; one on page 2.
+        let per_page = |p| s.matches.iter().filter(|m| m.page == p).count();
+        assert_eq!(per_page(1), 1, "page 2");
+        assert!(per_page(0) >= 5, "page 1 has {}", per_page(0));
+        // Smartcase: a capital makes it exact.
+        s.run(Some(&doc), &hashes, "Fish");
+        assert_eq!(s.matches.len(), 2, "heading and the blue one");
+        // A query across a run boundary and a ligature ("ffi" in efficient).
+        s.run(Some(&doc), &hashes, "efficient fisher");
+        assert_eq!(s.matches.len(), 1);
+        s.run(Some(&doc), &hashes, "and more");
+        assert_eq!(s.matches.len(), 1);
+        assert_eq!(s.matches[0].page, 1);
+        s.run(Some(&doc), &hashes, "zebra");
+        assert!(s.matches.is_empty());
+
+        if let Ok(out) = std::env::var("REX_TYPST_PNG") {
+            s.run(Some(&doc), &hashes, "fish");
+            s.current = Some(1);
+            let scale = 3.0;
+            let page = &doc.pages()[0];
+            let pm = typst_render::render(page, &typst_render::RenderOptions { pixel_per_pt: Scalar::new(scale), render_bleed: false });
+            let (w, h) = (pm.width(), pm.height());
+            let mut rgb: Vec<u8> = pm.data().chunks(4).flat_map(|p| [0, 1, 2].map(|c| p[c].saturating_add(255 - p[3]))).collect();
+            paint_highlights(&mut rgb, w, h, scale, s.highlights(0));
+            let pm2 = tiny_skia_pixmap(w, h, &rgb);
+            pm2.save_png(&out).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A match goes to the line and byte column its text starts at in the
+    /// source, which is where following a match puts the editor's cursor.
+    #[test]
+    fn match_resolves_to_source() {
+        let (dir, world, doc, hashes) = sample("place");
+        let main = dir.join("main.typ").canonicalize().unwrap();
+        let mut s = Search::default();
+        let mut places = |query: &str| -> Vec<Option<(usize, usize)>> {
+            s.run(Some(&doc), &hashes, query);
+            s.matches
+                .iter()
+                .map(|m| {
+                    match_place(&world, &doc, m).map(|(path, line, col)| {
+                        assert_eq!(path.canonicalize().unwrap(), main);
+                        (line, col)
+                    })
+                })
+                .collect()
+        };
+        // Plain text, part way along a line.
+        assert_eq!(places("first fish"), [Some((3, 5))]);
+        // The heading after its marker, then inside the content block.
+        assert_eq!(places("Fish"), [Some((2, 3)), Some((3, 42))]);
+        // A later line, on the second page.
+        assert_eq!(places("and more"), [Some((7, 7))]);
+        // Columns count bytes: the ï before it is two.
+        assert_eq!(places("otter"), [Some((7, 51))]);
+        // Page numbers have no source behind them.
+        assert_eq!(places("2"), [None]);
+        // Text in a link is a jump to the link, not to its source.
+        assert_eq!(places("walrus"), [None]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn tiny_skia_pixmap(w: u32, h: u32, rgb: &[u8]) -> tiny_skia::Pixmap {
+        let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+        for (d, s) in pm.data_mut().chunks_mut(4).zip(rgb.chunks(3)) {
+            d.copy_from_slice(&[s[0], s[1], s[2], 255]);
+        }
+        pm
+    }
 }
