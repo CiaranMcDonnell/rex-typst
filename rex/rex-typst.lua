@@ -21,6 +21,8 @@
 --   follow     scroll to the editor's cursor (default true)
 --   center     keep the editor's cursor in the middle of the preview
 --   focus_editor  focus the editor after a click jumps it (default true)
+--   search_jump   move the editor's cursor to the search match you go to
+--              (default true)
 --   image_mb   megabytes of rendered pages to keep in the pane (default 40)
 --   args       extra arguments for rex-typst, such as { "--root", "~/thesis" }
 
@@ -37,6 +39,7 @@ M.options = {
   follow = true,
   center = false,
   focus_editor = true,
+  search_jump = true,
   image_mb = 40,
   args = {},
 }
@@ -107,6 +110,7 @@ local function command(editor_id, args)
   if not o.follow then cmd[#cmd + 1] = "--no-follow" end
   if o.center then cmd[#cmd + 1] = "--center" end
   if not o.focus_editor then cmd[#cmd + 1] = "--no-focus-editor" end
+  if not o.search_jump then cmd[#cmd + 1] = "--no-search-jump" end
   if o.image_mb then
     cmd[#cmd + 1] = "--image-mb"
     cmd[#cmd + 1] = tostring(o.image_mb)
@@ -196,6 +200,20 @@ local function remote(preview_id, request)
   if not ok or type(reply) ~= "table" then return nil, "unreadable reply" end
   if reply.error then return nil, reply.error end
   return reply
+end
+
+-- Go to the next or previous match of the preview's search from wherever you
+-- are. It asks the preview rather than typing n or N, which turn the page
+-- when no search is on.
+local function step_action(back)
+  return function(ctx)
+    local preview = locate(ctx)
+    if not preview then fail("no preview is open") end
+    local reply, err = remote(preview.block_id, { op = "step", back = back })
+    if not reply then fail("the preview didn't answer: " .. tostring(err)) end
+    if (reply.total or 0) == 0 then fail("no search is on in the preview") end
+    return { block_id = preview.block_id, matches = reply.total, index = reply.current }
+  end
 end
 
 -- The reasons rex.ui gives when no app could ask, rather than the person
@@ -328,6 +346,8 @@ function M.setup(opts)
   action("typst_search", "Typst: Search Preview…",
     "Find text in the preview and pick a match to go to. Then n and N in the preview step through them.",
     function(ctx, args) return M.search(ctx, args) end, { query = "string?" })
+  action("typst_next_match", "Typst: Next Match", "Go to the next match of the preview's search.", step_action(false))
+  action("typst_prev_match", "Typst: Previous Match", "Go to the previous match of the preview's search.", step_action(true))
   return M
 end
 

@@ -104,6 +104,7 @@ Actions, also in the command palette under **Typst**:
 | `typst_goto_error` | jump the editor to the next error, or warning when there are none |
 | `typst_zoom_in`, `typst_zoom_out`, `typst_zoom_reset` | zoom the preview |
 | `typst_search` | search the preview from the command palette and pick a match (see below) |
+| `typst_next_match`, `typst_prev_match` | go to the next, previous match of the search, from any pane |
 
 To drive the preview from the editor, bind the actions you use, for example:
 
@@ -113,6 +114,9 @@ rex.bind("ctrl+space>-", "typst_zoom_out")
 rex.bind("ctrl+space>0", "typst_zoom_reset")
 rex.bind("ctrl+space>c", "typst_center")
 rex.bind("ctrl+space>e", "typst_goto_error")
+rex.bind("ctrl+space>/", "typst_search")
+rex.bind("ctrl+space>n", "typst_next_match")
+rex.bind("ctrl+space>p", "typst_prev_match")
 ```
 
 Keys in the preview pane:
@@ -125,8 +129,8 @@ Keys in the preview pane:
 | `0` | reset the zoom |
 | `ctrl-d` `ctrl-u`, `space` `b` | half page, page |
 | `n` `p`, `J` `K` | next, previous page |
-| `/` | search: type to find and highlight, `enter` to keep it, `esc` to cancel |
-| `n` `N` | with a search on: next, previous match (`J` `K` still turn pages) |
+| `/` | search: type to find and highlight, `enter` to keep it and take the editor's cursor to the match, `esc` to cancel |
+| `n` `N` | with a search on: next, previous match, taking the editor's cursor along (`J` `K` still turn pages) |
 | `esc` | turn the search off |
 | `g` `G` | first, last page |
 | click | jump the editor to that spot |
@@ -153,6 +157,7 @@ require("rex-typst").setup{
   follow = true,              -- scroll with the editor's cursor
   center = false,             -- keep the cursor in the middle of the preview
   focus_editor = true,        -- focus the editor after a click or `e` jumps it
+  search_jump = true,         -- move the editor's cursor to the search match you go to
   image_mb = 40,              -- megabytes of rendered pages to keep in the pane
   args = {},                  -- extra arguments, such as { "--root", "/path" }
 }
@@ -184,7 +189,8 @@ terminals (Rex's iPad app among them) limit how much image data a pane can hold.
 
 `typst_search` asks for the text in the command palette, highlights the matches in the
 preview, and lists them with their page and the text around them; pick one to go there,
-or press escape to put the preview back. `rex do typst_search query=…` searches without
+and the editor's cursor goes to its source too, or press escape to put the preview back
+and leave the cursor alone. `rex do typst_search query=…` searches without
 asking. Palette questions need a Rex app that can show them (Rex for Mac 0.1.0-preview.32
 or later, with a server at API revision 17 or later); where the app can't, such as Rex for
 Windows for now, the action opens the preview's `/` search instead. The action talks to
@@ -195,6 +201,14 @@ Search reads the text and glyph positions from the laid-out pages, so it finds w
 document shows (headings, math text, generated content) rather than the source. Case is
 ignored unless the query has a capital, and line breaks match spaces. Matches are tinted
 into the page images, so only pages whose highlights change are sent again.
+
+Going to a match, with `enter`, `n`, `N` or the palette's list, moves the editor's cursor
+to where that text is in the source, without taking the focus. This needs the Neovim
+link; other editors are left alone. The cursor doesn't move while you type the query or
+look through the palette's list. Text with no source behind it, such as a page number,
+leaves the cursor where it is, and so does text inside a link, such as an outline entry,
+and rotated text. Turn it off with `search_jump = false`, or `--no-search-jump` on the
+command line.
 
 With Neovim, rex-typst keeps one msgpack-RPC connection to its socket and installs
 autocmds that push the cursor, the unsaved text of `.typ` buffers, and saves as they
