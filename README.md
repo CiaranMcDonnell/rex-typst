@@ -23,59 +23,70 @@ server is on another machine.
 
 ## Install
 
-There are two parts: the `rex-typst` binary, which goes on the machine your Rex sessions
-run on, and a small Lua module for your Rex config.
+Do this on the machine your Rex server runs on. If that's a remote machine, install it
+there; the preview is drawn by your Rex app over the same connection as everything else.
 
-**1. Get Rust 1.92 or newer**, if you don't have it:
-
-```sh
-brew install rust        # or: curl https://sh.rustup.rs -sSf | sh
-rustc --version          # 1.92 or newer
-```
-
-**2. Clone and build** (the first build takes a few minutes). Clone it wherever you
-keep code; the commands below run from inside the clone, so the location doesn't matter:
+### With Homebrew (Mac and Linux)
 
 ```sh
-git clone https://github.com/CiaranMcDonnell/rex-typst.git
-cd rex-typst
-cargo install --path . --root ~/.local     # installs ~/.local/bin/rex-typst
+brew tap CiaranMcDonnell/rex-typst https://github.com/CiaranMcDonnell/rex-typst
+brew install CiaranMcDonnell/rex-typst/rex-typst
+rex-typst-setup
 ```
 
-`~/.local/bin` has to be on your login shell's `PATH`; check with `which rex-typst`. If it
-isn't, add `export PATH="$HOME/.local/bin:$PATH"` to your login profile (`~/.zprofile`
-for zsh, `~/.bash_profile` for bash), or set `bin` (below) to the binary's full path.
+It's built from source, so the install takes a few minutes. Homebrew gets Rust for the
+build if you don't have its copy.
 
-**3. Link the Rex module** next to your `init.lua`. Still inside the clone:
-
-```sh
-mkdir -p ~/.config/rex
-ln -s "$PWD/rex/rex-typst.lua" ~/.config/rex/rex-typst.lua
-```
-
-**4. Turn it on.** Add this to `~/.config/rex/init.lua`:
+`rex-typst-setup` links the Lua module into Rex's config folder, adds these lines to your
+`init.lua` unless it already loads rex-typst, and reloads Rex. Change the key or add
+[options](#options) there if you like.
 
 ```lua
 require("rex-typst").setup{}
 rex.bind("ctrl+space>t", "typst_toggle")
 ```
 
-then apply it:
+**Updating:**
 
 ```sh
-rex config check && rex config reload
+brew update && brew upgrade rex-typst && rex config reload
 ```
 
-**Updating**, from inside the clone:
+then close and reopen any open preview.
+
+**Removing:**
 
 ```sh
-git pull && cargo install --path . --root ~/.local
+rex-typst-setup --uninstall && brew uninstall rex-typst
 ```
 
-The Lua module is a symlink, so `git pull` updates it; run `rex config reload` if it changed.
+**Switching from a clone:** install as above, and `rex-typst-setup` points Rex at
+Homebrew's copy. Then remove the old binary with
+`cargo uninstall --root ~/.local rex-typst`.
 
-**Remote sessions:** if your Rex server runs on another machine, do steps 1–3 there; the
-preview is drawn by your Rex app over the same connection as everything else.
+### From source
+
+With Rust 1.92 or newer (`rustc --version`), clone it wherever you keep code and build it:
+
+```sh
+git clone https://github.com/CiaranMcDonnell/rex-typst.git
+cd rex-typst
+cargo install --path . --root ~/.local     # installs ~/.local/bin/rex-typst
+rex/setup.sh                               # the same setup as above
+```
+
+`~/.local/bin` has to be on your login shell's `PATH`; check with `which rex-typst`. If it
+isn't, add `export PATH="$HOME/.local/bin:$PATH"` to your login profile (`~/.zprofile`
+for zsh, `~/.bash_profile` for bash), or set `bin` (below) to the binary's full path.
+
+To update, from inside the clone:
+
+```sh
+git pull && cargo install --path . --root ~/.local && rex config reload
+```
+
+To remove it, run `rex/setup.sh --uninstall`, then
+`cargo uninstall --root ~/.local rex-typst`.
 
 ## Use
 
@@ -213,3 +224,14 @@ command line.
 With Neovim, rex-typst keeps one msgpack-RPC connection to its socket and installs
 autocmds that push the cursor, the unsaved text of `.typ` buffers, and saves as they
 happen, so nothing polls while you work. It reconnects if Neovim restarts.
+
+## Releasing
+
+Set the new version in `Cargo.toml` and `Cargo.lock`, and the matching `tag` in
+`Formula/rex-typst.rb`, in one commit on `main`. Then tag that commit and push both:
+
+```sh
+git tag v0.2.0 && git push --atomic origin main v0.2.0
+```
+
+`brew upgrade` offers the new version once that's pushed.
