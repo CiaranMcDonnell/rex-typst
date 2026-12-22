@@ -1,7 +1,7 @@
 class RexTypst < Formula
   desc "Live Typst preview in a Rex pane, drawn with kitty graphics"
   homepage "https://github.com/CiaranMcDonnell/rex-typst"
-  url "https://github.com/CiaranMcDonnell/rex-typst.git", tag: "v0.1.0"
+  url "https://github.com/CiaranMcDonnell/rex-typst.git", tag: "v0.1.1"
   head "https://github.com/CiaranMcDonnell/rex-typst.git", branch: "main"
 
   depends_on "rust" => :build
